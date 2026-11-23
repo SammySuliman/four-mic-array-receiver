@@ -1,16 +1,16 @@
-"""Record validated four-channel packets from the receiver board.
+"""Record validated beamformed packets from the receiver board.
 
 The receiver firmware must forward each valid SPI AudioFrame_t packet to a
 PC-facing serial port for this script to read it. This script does not access
 SPI directly through the STM32 board's GPIO pins.
 
-CombinedAudioFrame_t wire format, little-endian:
-    uint8_t  magic0       = 0xCC
-    uint8_t  magic1       = 0x33
+BeamformedAudioFrame_t wire format, little-endian:
+    uint8_t  magic0       = 0xBE
+    uint8_t  magic1       = 0xEF
     uint16_t frame_id
-    uint16_t payload_size = 2048
-    int16_t  samples[1024] (256 four-channel frames, interleaved)
-    uint16_t checksum      (sum of the first 2054 bytes)
+    uint16_t payload_size = 512
+    int16_t  samples[256]
+    uint16_t checksum     (sum of the first 518 bytes)
 """
 
 import argparse
@@ -25,14 +25,15 @@ import serial.tools.list_ports
 from serial.serialutil import SerialException
 
 
-MAGIC = b"\xCC\x33"
 AUDIO_FRAME_SAMPLES = 256
-AUDIO_CHANNELS = 4
 AUDIO_BYTES_PER_SAMPLE = 2
-PAYLOAD_SIZE = AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS * AUDIO_BYTES_PER_SAMPLE
 HEADER_SIZE = 6
 CHECKSUM_SIZE = 2
-FRAME_SIZE = HEADER_SIZE + PAYLOAD_SIZE + CHECKSUM_SIZE
+PACKET_FORMATS = {
+    b"\xBE\xEF": (1, AUDIO_FRAME_SAMPLES * 1 * AUDIO_BYTES_PER_SAMPLE),
+    # Keep compatibility with older four-channel recordings.
+    b"\xCC\x33": (4, AUDIO_FRAME_SAMPLES * 4 * AUDIO_BYTES_PER_SAMPLE),
+}
 SAMPLE_RATE = 16000
 
 
@@ -57,12 +58,17 @@ def checksum_u8(data):
 
 
 def extract_frame(buffer):
-    """Return (frame_id, samples) when a valid frame is available."""
+    """Return (frame_id, samples, channel_count) for a valid packet."""
     while True:
-        magic_index = buffer.find(MAGIC)
+        matches = [(buffer.find(magic), magic)
+                   for magic in PACKET_FORMATS]
+        matches = [(index, magic) for index, magic in matches if index >= 0]
+        magic_index, magic = min(matches, default=(-1, None),
+                                  key=lambda item: item[0])
         if magic_index < 0:
             # Keep a possible first magic byte for the next serial read.
-            if buffer[-1:] == MAGIC[:1]:
+            if any(buffer[-1:] == candidate[:1]
+                   for candidate in PACKET_FORMATS):
                 del buffer[:-1]
             else:
                 buffer.clear()
@@ -71,14 +77,16 @@ def extract_frame(buffer):
         if magic_index:
             del buffer[:magic_index]
 
-        if len(buffer) < FRAME_SIZE:
+        channel_count, payload_size_expected = PACKET_FORMATS[magic]
+        frame_size = HEADER_SIZE + payload_size_expected + CHECKSUM_SIZE
+        if len(buffer) < frame_size:
             return None
 
-        candidate = bytes(buffer[:FRAME_SIZE])
+        candidate = bytes(buffer[:frame_size])
         frame_id, payload_size = struct.unpack_from("<HH", candidate, 2)
-        received_checksum = struct.unpack_from("<H", candidate, FRAME_SIZE - 2)[0]
+        received_checksum = struct.unpack_from("<H", candidate, frame_size - 2)[0]
 
-        if payload_size != PAYLOAD_SIZE:
+        if payload_size != payload_size_expected:
             del buffer[:2]
             continue
 
@@ -89,11 +97,11 @@ def extract_frame(buffer):
             continue
 
         samples = np.frombuffer(
-            candidate[HEADER_SIZE:HEADER_SIZE + PAYLOAD_SIZE],
+            candidate[HEADER_SIZE:HEADER_SIZE + payload_size_expected],
             dtype="<i2",
         ).copy()
-        del buffer[:FRAME_SIZE]
-        return frame_id, samples
+        del buffer[:frame_size]
+        return frame_id, samples, channel_count
 
 
 def parse_args():
@@ -123,6 +131,7 @@ def main():
     valid_frames = 0
     bad_or_skipped_frames = 0
     previous_frame_id = None
+    recorded_channels = None
     start_time = time.monotonic()
 
     try:
@@ -139,7 +148,13 @@ def main():
                 if parsed is None:
                     break
 
-                frame_id, samples = parsed
+                frame_id, samples, channel_count = parsed
+                if recorded_channels is None:
+                    recorded_channels = channel_count
+                elif channel_count != recorded_channels:
+                    # Do not mix old four-channel packets with new mono
+                    # beamformed packets if the board is reset mid-recording.
+                    continue
                 if previous_frame_id is not None:
                     expected = (previous_frame_id + 1) & 0xFFFF
                     if frame_id != expected:
@@ -181,13 +196,13 @@ def main():
 
 
     with wave.open(args.output, "wb") as wav_file:
-        wav_file.setnchannels(AUDIO_CHANNELS)
+        wav_file.setnchannels(recorded_channels)
         wav_file.setsampwidth(AUDIO_BYTES_PER_SAMPLE)
         wav_file.setframerate(SAMPLE_RATE)
         wav_file.writeframes(all_samples.tobytes())
 
-    stereo_frames = len(all_samples) // AUDIO_CHANNELS
-    duration = stereo_frames / SAMPLE_RATE
+    audio_frames = len(all_samples) // recorded_channels
+    duration = audio_frames / SAMPLE_RATE
     print(f"Saved {args.output}")
     print(f"Valid frames: {valid_frames}")
     print(f"Skipped frames: {bad_or_skipped_frames}")

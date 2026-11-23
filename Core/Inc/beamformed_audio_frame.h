@@ -1,0 +1,30 @@
+#ifndef BEAMFORMED_AUDIO_FRAME_H
+#define BEAMFORMED_AUDIO_FRAME_H
+
+#include <stdint.h>
+
+#define BEAMFORMED_AUDIO_MAGIC_0          0xBE
+#define BEAMFORMED_AUDIO_MAGIC_1          0xEF
+#define BEAMFORMED_AUDIO_FRAME_SAMPLES    256
+#define BEAMFORMED_AUDIO_CHANNELS         1
+#define BEAMFORMED_AUDIO_BYTES_PER_SAMPLE 2
+#define BEAMFORMED_AUDIO_PAYLOAD_BYTES \
+    (BEAMFORMED_AUDIO_FRAME_SAMPLES * BEAMFORMED_AUDIO_CHANNELS * \
+     BEAMFORMED_AUDIO_BYTES_PER_SAMPLE)
+#define BEAMFORMED_AUDIO_HEADER_BYTES     6
+#define BEAMFORMED_AUDIO_CRC_BYTES        2
+#define BEAMFORMED_AUDIO_TOTAL_BYTES \
+    (BEAMFORMED_AUDIO_HEADER_BYTES + BEAMFORMED_AUDIO_PAYLOAD_BYTES + \
+     BEAMFORMED_AUDIO_CRC_BYTES)
+
+typedef struct __attribute__((packed))
+{
+    uint8_t magic0;
+    uint8_t magic1;
+    uint16_t frame_id;
+    uint16_t payload_size;
+    int16_t samples[BEAMFORMED_AUDIO_FRAME_SAMPLES];
+    uint16_t checksum;
+} BeamformedAudioFrame_t;
+
+#endif
