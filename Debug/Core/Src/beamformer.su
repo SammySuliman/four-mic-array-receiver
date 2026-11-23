@@ -1,0 +1,4 @@
+../Core/Src/beamformer.c:10:16:clip16	16	static
+../Core/Src/beamformer.c:15:6:beamformer_init	16	static
+../Core/Src/beamformer.c:20:6:beamformer_set_lags	24	static
+../Core/Src/beamformer.c:30:6:beamformer_process	72	static

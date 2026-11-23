@@ -1,0 +1,7 @@
+../Core/Src/gcc_phat.c:29:17:bitrev9	24	static
+../Core/Src/gcc_phat.c:34:13:fft_step	64	static
+../Core/Src/gcc_phat.c:47:6:gcc_phat_init	24	static
+../Core/Src/gcc_phat.c:57:5:gcc_phat_feed	24	static
+../Core/Src/gcc_phat.c:66:6:gcc_phat_tick	136	static
+../Core/Src/gcc_phat.c:150:5:gcc_phat_ready	4	static
+../Core/Src/gcc_phat.c:151:6:gcc_phat_get_delays	24	static

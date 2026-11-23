@@ -13,7 +13,9 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "audio_frame.h"
-#include "combined_audio_frame.h"
+#include "mono_audio_frame.h"
+#include "gcc_phat.h"
+#include "beamformer.h"
 #include <stdint.h>
 #include <string.h>
 /* USER CODE END Includes */
@@ -76,8 +78,11 @@ static volatile uint8_t local_queue_tail = 0;
 static int16_t latest_local_samples[AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS];
 static volatile uint32_t local_audio_underruns = 0;
 static volatile uint32_t local_audio_overruns = 0;
-static volatile uint32_t combined_audio_frames = 0;
-static uint16_t combined_frame_id = 0;
+static volatile uint32_t mono_audio_frames = 0;
+static volatile uint32_t mono_uart_errors = 0;
+static volatile uint32_t calibration_invalid_frames = 0;
+static uint8_t calibration_applied = 0;
+static uint16_t mono_frame_id = 0;
 
 /* USER CODE END PV */
 
@@ -95,7 +100,7 @@ static int16_t ClampAudio(int32_t value);
 static void ProcessLocalMicHalf(uint32_t offset);
 static void ServiceLocalMicrophones(void);
 static void TakeLocalAudioFrame(int16_t *samples);
-static void BuildAndForwardCombinedFrame(const AudioFrame_t *remote_frame);
+static void BuildAndForwardMonoFrame(const AudioFrame_t *remote_frame);
 static void RecoverSPI1(void);
 static int TransmitterReady(void);
 /* USER CODE END PFP */
@@ -249,36 +254,48 @@ static void ServiceLocalMicrophones(void)
     }
 }
 
-static void BuildAndForwardCombinedFrame(const AudioFrame_t *remote_frame)
+/* SPI code above is unchanged. This function operates only on already-received PCM. */
+static void BuildAndForwardMonoFrame(const AudioFrame_t *remote_frame)
 {
-    static CombinedAudioFrame_t combined;
+    static MonoAudioFrame_t mono;
+    static int16_t mono_pcm[AUDIO_FRAME_SAMPLES];
+    static int16_t four_ch[AUDIO_FRAME_SAMPLES * 4U];
     int16_t local_samples[AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS];
 
+    /* The old implementation substitutes stale samples on underrun.
+       Keep that behavior for transport compatibility, but do NOT use
+       such a frame to estimate calibration delays. */
+    uint32_t underruns_before = local_audio_underruns;
     TakeLocalAudioFrame(local_samples);
+    int fresh_local = (underruns_before == local_audio_underruns);
 
-    combined.magic0 = COMBINED_AUDIO_MAGIC_0;
-    combined.magic1 = COMBINED_AUDIO_MAGIC_1;
-    combined.frame_id = combined_frame_id++;
-    combined.payload_size = COMBINED_AUDIO_PAYLOAD_BYTES;
-
-    for (uint32_t i = 0; i < AUDIO_FRAME_SAMPLES; i++)
-    {
-        /* Channels 0/1 are transmitter mics; 2/3 are receiver mics. */
-        combined.samples[4U * i] = remote_frame->samples[2U * i];
-        combined.samples[4U * i + 1U] = remote_frame->samples[2U * i + 1U];
-        combined.samples[4U * i + 2U] = local_samples[2U * i];
-        combined.samples[4U * i + 3U] = local_samples[2U * i + 1U];
+    for (uint32_t i = 0; i < AUDIO_FRAME_SAMPLES; i++) {
+        four_ch[4U*i]       = remote_frame->samples[2U*i];
+        four_ch[4U*i + 1U]  = remote_frame->samples[2U*i + 1U];
+        four_ch[4U*i + 2U]  = local_samples[2U*i];
+        four_ch[4U*i + 3U]  = local_samples[2U*i + 1U];
+    }
+    if (fresh_local && !gcc_phat_ready()) {
+        (void)gcc_phat_feed(four_ch, AUDIO_FRAME_SAMPLES);
+    } else if (!fresh_local) {
+        calibration_invalid_frames++;
     }
 
-    combined.checksum = audio_checksum_u8(
-        (uint8_t *)&combined,
-        COMBINED_AUDIO_TOTAL_BYTES - COMBINED_AUDIO_CRC_BYTES);
+    /* Before calibration, 0-lag steering is used; no SPI changes. */
+    mono.magic0 = MONO_MAGIC_0;
+    mono.magic1 = MONO_MAGIC_1;
+    mono.frame_id = mono_frame_id++;
+    mono.payload_size = MONO_PAYLOAD_BYTES;
+    beamformer_process(four_ch, mono_pcm, AUDIO_FRAME_SAMPLES);
+    memcpy(mono.samples, mono_pcm, sizeof(mono_pcm));
+    mono.checksum = audio_checksum_u8(
+        (const uint8_t *)&mono, MONO_TOTAL_BYTES - 2U);
 
-    if (HAL_UART_Transmit(&huart1, (uint8_t *)&combined,
-                          COMBINED_AUDIO_TOTAL_BYTES, 100) == HAL_OK)
-    {
-        combined_audio_frames++;
-    }
+    if (HAL_UART_Transmit(&huart1, (uint8_t *)&mono,
+                          MONO_TOTAL_BYTES, 100U) == HAL_OK)
+        mono_audio_frames++;
+    else
+        mono_uart_errors++;
 }
 
 static void ProcessRemoteAudioFrame(AudioFrame_t *frame)
@@ -288,7 +305,7 @@ static void ProcessRemoteAudioFrame(AudioFrame_t *frame)
     {
         HAL_GPIO_TogglePin(USER_LED_GPIO_Port, USER_LED_Pin);
     }
-    BuildAndForwardCombinedFrame(frame);
+    BuildAndForwardMonoFrame(frame);
 }
 
 void HAL_DFSDM_FilterRegConvHalfCpltCallback(DFSDM_Filter_HandleTypeDef *hdfsdm_filter)
@@ -318,7 +335,7 @@ int main(void)
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
-
+///////////////////////////////////////////////////////////////////////////
   /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
   HAL_Init();
 
@@ -340,6 +357,8 @@ int main(void)
   MX_USART1_UART_Init();
   MX_SPI1_Init();
   /* USER CODE BEGIN 2 */
+  gcc_phat_init();
+  beamformer_init();
   if (HAL_DFSDM_FilterRegularStart_DMA(&hdfsdm1_filter1, mic1_dma,
                                        MIC_DMA_SAMPLES) != HAL_OK)
   {
@@ -366,6 +385,14 @@ int main(void)
   {
 
     ServiceLocalMicrophones();
+    /* Only a bounded number of FFT butterflies per iteration. */
+    gcc_phat_tick();
+    if (!calibration_applied && gcc_phat_ready()) {
+        float delays[4];
+        gcc_phat_get_delays(delays);
+        beamformer_set_lags(delays);
+        calibration_applied = 1U;
+    }
 
     /* Do not clock SPI while the transmitter is booting or recovering. */
     if (!TransmitterReady())
