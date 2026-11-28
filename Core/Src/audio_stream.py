@@ -127,7 +127,9 @@ def main():
     ser = serial.Serial(port, args.baud, timeout=0.1)
     buffer = bytearray()
     recorded_samples = []
+    recorded_frame_ids = []
     valid_frames = 0
+    duplicate_frames = 0
     bad_or_skipped_frames = 0
     previous_frame_id = None
     recorded_channels = None
@@ -155,11 +157,22 @@ def main():
                     # beamformed packets if the board is reset mid-recording.
                     continue
                 if previous_frame_id is not None:
-                    expected = (previous_frame_id + 1) & 0xFFFF
-                    if frame_id != expected:
-                        bad_or_skipped_frames += (frame_id - expected) & 0xFFFF
+                    delta = (frame_id - previous_frame_id) & 0xFFFF
+
+                    if delta == 0:
+                        duplicate_frames += 1
+
+                    elif delta == 1:
+                        pass  # Normal consecutive frame
+
+                    elif delta < 0x8000:
+                        bad_or_skipped_frames += delta - 1
+
+                    else:
+                        out_of_order_frames += 1
                 previous_frame_id = frame_id
                 recorded_samples.append(samples)
+                recorded_frame_ids.append(frame_id)
                 valid_frames += 1
 
                 if valid_frames % 16 == 0:
@@ -203,9 +216,14 @@ def main():
     audio_frames = len(all_samples) // recorded_channels
     duration = audio_frames / SAMPLE_RATE
     print(f"Saved {args.output}")
-    print(f"Valid frames: {valid_frames}")
+    #print(f"Valid frames: {valid_frames}")
     print(f"Skipped frames: {bad_or_skipped_frames}")
     print(f"Audio duration: {duration:.2f} seconds")
+    print(f"Duplicate frames: {duplicate_frames}")
+    print(f"Duplicate percentage: {100 * duplicate_frames / valid_frames:.2f}%")
+    print("\n========== FRAME IDs ==========")
+    for i, fid in enumerate(recorded_frame_ids):
+        print(f"Packet {i}: Frame ID = {fid}")
     return 0
 
 
