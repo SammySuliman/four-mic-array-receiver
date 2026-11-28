@@ -78,6 +78,8 @@ static volatile uint32_t local_audio_underruns = 0;
 static volatile uint32_t local_audio_overruns = 0;
 static volatile uint32_t mono_audio_frames = 0;
 
+#define SPI_REQUEST_INTERVAL_MS 8U
+static uint32_t last_spi_request_tick = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -370,6 +372,15 @@ int main(void)
         HAL_Delay(1);
         continue;
     }
+
+    /* Enforce minimum time between SPI requests */
+    if ((HAL_GetTick() - last_spi_request_tick)
+        < SPI_REQUEST_INTERVAL_MS)
+    {
+        continue;
+    }
+
+    last_spi_request_tick = HAL_GetTick();
 
     if (ReceiveAudioFrame_SPI(&rx_frame))
     {
