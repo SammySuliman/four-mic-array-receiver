@@ -13,6 +13,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "audio_frame.h"
+#include "beamformer.h"
 #include "gcc_phat.h"
 #include "mono_audio_frame.h"
 #include <stdint.h>
@@ -82,6 +83,7 @@ static volatile uint32_t mono_audio_frames = 0;
 #define SPI_REQUEST_INTERVAL_MS 0U
 static uint32_t last_spi_request_tick = 0;
 static uint32_t gcc_frame_interval_counter = 0U;
+static uint8_t gcc_next_pair = GCC_PAIR_12;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -257,8 +259,8 @@ static void BuildAndForwardMonoFrame(const AudioFrame_t *remote_frame)
     static MonoAudioFrame_t mono;
     int16_t local_samples[AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS];
 
-    /* Keep the original local queue consumption for an isolated comparison.
-       The local samples are intentionally NOT used in this test output. */
+    /* Consume exactly one local frame for both local-pair GCC-PHAT and
+       four-microphone beamforming. */
     TakeLocalAudioFrame(local_samples);
 
     mono.magic0 = MONO_MAGIC_0;
@@ -266,10 +268,18 @@ static void BuildAndForwardMonoFrame(const AudioFrame_t *remote_frame)
     mono.frame_id = remote_frame->frame_id;
     mono.payload_size = MONO_PAYLOAD_BYTES;
 
-    /* TEST: TX Mic 1 ONLY. No GCC-PHAT, beamforming, or averaging. */
-    for (uint32_t i = 0; i < AUDIO_FRAME_SAMPLES; i++)
+    /* Default output: fixed zero-degree four-microphone delay-and-sum. If
+       beamforming is disabled or an unsupported nonzero steering angle is
+       selected, retain the original TX Mic 1 diagnostic bypass. */
+    if (!beamformer_process(remote_frame->samples,
+                            local_samples,
+                            mono.samples,
+                            AUDIO_FRAME_SAMPLES))
     {
-        mono.samples[i] = remote_frame->samples[2U * i + 1U];
+        for (uint32_t i = 0; i < AUDIO_FRAME_SAMPLES; i++)
+        {
+            mono.samples[i] = remote_frame->samples[2U * i + 1U];
+        }
     }
 
     mono.checksum = audio_checksum_u8(
@@ -281,13 +291,29 @@ static void BuildAndForwardMonoFrame(const AudioFrame_t *remote_frame)
         mono_audio_frames++;
     }
 
-    /* Observational only: use A1's received stereo pair without changing
-       the mono packet currently forwarded to the PC. */
+    /* Observational only: alternate the same staged GCC-PHAT calculation
+       between A1's pair (12) and A2's local pair (34). The feed function
+       copies the selected frame before this stack buffer or rx_frame can be
+       reused. */
     gcc_frame_interval_counter++;
     if (gcc_frame_interval_counter >= GCC_UPDATE_INTERVAL_FRAMES)
     {
         gcc_frame_interval_counter = 0U;
-        (void)gcc_phat_feed(remote_frame->samples, AUDIO_FRAME_SAMPLES);
+
+        if (gcc_next_pair == GCC_PAIR_12)
+        {
+            (void)gcc_phat_feed_pair(remote_frame->samples,
+                                     AUDIO_FRAME_SAMPLES,
+                                     GCC_PAIR_12);
+            gcc_next_pair = GCC_PAIR_34;
+        }
+        else
+        {
+            (void)gcc_phat_feed_pair(local_samples,
+                                     AUDIO_FRAME_SAMPLES,
+                                     GCC_PAIR_34);
+            gcc_next_pair = GCC_PAIR_12;
+        }
     }
 }
 
@@ -350,6 +376,7 @@ int main(void)
   MX_USART1_UART_Init();
   MX_SPI1_Init();
   gcc_phat_init();
+  beamformer_init();
   /* USER CODE BEGIN 2 */
   if (HAL_DFSDM_FilterRegularStart_DMA(&hdfsdm1_filter1, mic1_dma,
                                        MIC_DMA_SAMPLES) != HAL_OK)

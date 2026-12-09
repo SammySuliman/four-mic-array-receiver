@@ -22,12 +22,19 @@ static float phat_spectrum[GCC_FFT_LENGTH];
 static float correlation[GCC_FFT_LENGTH];
 static float window_coefficients[GCC_INPUT_SAMPLES];
 static uint8_t stage = GCC_STAGE_IDLE;
+static uint8_t active_pair = GCC_PAIR_12;
 static uint8_t result_available = 0U;
 static uint32_t calculation_cycles_accum = 0U;
 
 volatile float tdoa_12_samples = 0.0f;
 volatile float tdoa_12_us = 0.0f;
+volatile float tdoa_34_samples = 0.0f;
+volatile float tdoa_34_us = 0.0f;
 volatile uint32_t gcc_update_count = 0U;
+volatile uint32_t gcc_update_count_12 = 0U;
+volatile uint32_t gcc_update_count_34 = 0U;
+volatile uint8_t gcc_result_valid_12 = 0U;
+volatile uint8_t gcc_result_valid_34 = 0U;
 volatile uint32_t gcc_execution_cycles = 0U;
 volatile uint32_t gcc_max_execution_cycles = 0U;
 volatile float gcc_execution_us = 0.0f;
@@ -140,6 +147,14 @@ static void gcc_finish_calculation(void)
 
     if (peak <= GCC_EPSILON || peak < (2.0f * mean))
     {
+        if (active_pair == GCC_PAIR_12)
+        {
+            gcc_result_valid_12 = 0U;
+        }
+        else
+        {
+            gcc_result_valid_34 = 0U;
+        }
         stage = GCC_STAGE_IDLE;
         result_available = 0U;
         return;
@@ -165,9 +180,25 @@ static void gcc_finish_calculation(void)
             if (fraction < -0.5f) fraction = -0.5f;
         }
 
-        tdoa_12_samples = (float)integer_lag + fraction;
-        tdoa_12_us = tdoa_12_samples * 1000000.0f /
-                      GCC_SAMPLE_RATE_HZ;
+        const float tdoa_samples = (float)integer_lag + fraction;
+        const float tdoa_us = tdoa_samples * 1000000.0f /
+                              GCC_SAMPLE_RATE_HZ;
+
+        if (active_pair == GCC_PAIR_12)
+        {
+            tdoa_12_samples = tdoa_samples;
+            tdoa_12_us = tdoa_us;
+            gcc_update_count_12++;
+            gcc_result_valid_12 = 1U;
+        }
+        else
+        {
+            tdoa_34_samples = tdoa_samples;
+            tdoa_34_us = tdoa_us;
+            gcc_update_count_34++;
+            gcc_result_valid_34 = 1U;
+        }
+
         result_available = 1U;
         gcc_update_count++;
     }
@@ -188,11 +219,18 @@ void gcc_phat_init(void)
     }
 
     stage = GCC_STAGE_IDLE;
+    active_pair = GCC_PAIR_12;
     result_available = 0U;
     calculation_cycles_accum = 0U;
     tdoa_12_samples = 0.0f;
     tdoa_12_us = 0.0f;
+    tdoa_34_samples = 0.0f;
+    tdoa_34_us = 0.0f;
     gcc_update_count = 0U;
+    gcc_update_count_12 = 0U;
+    gcc_update_count_34 = 0U;
+    gcc_result_valid_12 = 0U;
+    gcc_result_valid_34 = 0U;
     gcc_execution_cycles = 0U;
     gcc_max_execution_cycles = 0U;
     gcc_execution_us = 0.0f;
@@ -200,18 +238,22 @@ void gcc_phat_init(void)
     gcc_feed_skipped = 0U;
 }
 
-int gcc_phat_feed(const int16_t *interleaved_stereo, uint16_t frames)
+int gcc_phat_feed_pair(const int16_t *interleaved_stereo,
+                       uint16_t frames,
+                       uint8_t pair)
 {
     float channel_power[2] = {0.0f, 0.0f};
     float channel_mean[2] = {0.0f, 0.0f};
     uint32_t stage_start_cycles;
 
-    if (stage != GCC_STAGE_IDLE || frames != GCC_INPUT_SAMPLES)
+    if (stage != GCC_STAGE_IDLE || frames != GCC_INPUT_SAMPLES ||
+        (pair != GCC_PAIR_12 && pair != GCC_PAIR_34))
     {
         gcc_feed_skipped++;
         return 0;
     }
 
+    active_pair = pair;
     calculation_cycles_accum = 0U;
     stage_start_cycles = DWT->CYCCNT;
 
@@ -245,9 +287,18 @@ int gcc_phat_feed(const int16_t *interleaved_stereo, uint16_t frames)
         (channel_power[1] / (float)GCC_INPUT_SAMPLES) <
             (GCC_MIN_RMS * GCC_MIN_RMS))
     {
+        if (active_pair == GCC_PAIR_12)
+        {
+            gcc_result_valid_12 = 0U;
+        }
+        else
+        {
+            gcc_result_valid_34 = 0U;
+        }
         gcc_record_execution();
         result_available = 0U;
-        return 0;
+        /* The pair was accepted and measured, but rejected for low RMS. */
+        return 1;
     }
 
     stage_start_cycles = DWT->CYCCNT;
@@ -260,6 +311,11 @@ int gcc_phat_feed(const int16_t *interleaved_stereo, uint16_t frames)
 
     stage = GCC_STAGE_FFT_CH0;
     return 1;
+}
+
+int gcc_phat_feed(const int16_t *interleaved_stereo, uint16_t frames)
+{
+    return gcc_phat_feed_pair(interleaved_stereo, frames, GCC_PAIR_12);
 }
 
 void gcc_phat_tick(void)
