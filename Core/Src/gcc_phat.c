@@ -1,151 +1,329 @@
 #include "gcc_phat.h"
+#include "arm_math.h"
+#include "stm32l4xx.h"
 #include <math.h>
-#include <string.h>
-/* Portable FFT, avoids adding CMSIS-DSP build dependencies. Optimize later. */
-#define PI_F 3.14159265358979323846f
-#define BUDGET 256U
-#define MAX_ABS_LAG 96 /* +/- 6 ms at 16 kHz; widen for large inter-board offsets */
-#define MIN_PEAK_TO_MEAN 3.5f
-#define MIN_AC_RMS 12.0f
-#define CAL_WINDOWS 3
+#include <stddef.h>
 
-typedef struct {float re, im;} Cpx;
-static int16_t capture[4][GCC_N];
-static Cpx spectrum[4][GCC_N];
-static Cpx workspace[GCC_N];
-static Cpx twiddle[GCC_N/2];
-static float hann[GCC_N];
-static float trial[4], accum[4];
-static float result[4];
-static uint16_t filled;
-static uint16_t pos, fft_len, butterfly, pair;
-static uint8_t stage, fft_chan, windows_ok, have_result;
-static uint8_t capturing, computing;
-static float peak_power, rms_power;
-volatile uint32_t gcc_calibrations_ok=0, gcc_calibrations_bad=0, gcc_feed_skipped=0;
-/* stages: 0 idle; 1 prepare channel FFT; 2 forward butterfly;
- * 3 prepare inverse correlation; 4 PHAT bins; 5 inverse butterfly;
- * 6 find peak; 7 finish window. */
-static uint16_t bitrev9(uint16_t a) {
-    uint16_t b=0;
-    for(uint16_t i=0;i<9;i++){b=(uint16_t)((b<<1)|(a&1U));a>>=1;}
-    return b;
-}
-static void fft_step(Cpx *data, uint16_t len, uint16_t b, int inverse) {
-    const uint16_t half=(uint16_t)(len/2U);
-    const uint16_t base=(uint16_t)((b/half)*len);
-    const uint16_t j=(uint16_t)(b%half);
-    Cpx w=twiddle[j*(GCC_N/len)];
-    if(inverse) w.im=-w.im;
-    const Cpx v=data[base+j+half];
-    const float tr=v.re*w.re-v.im*w.im;
-    const float ti=v.re*w.im+v.im*w.re;
-    const Cpx u=data[base+j];
-    data[base+j].re=u.re+tr;data[base+j].im=u.im+ti;
-    data[base+j+half].re=u.re-tr;data[base+j+half].im=u.im-ti;
-}
-void gcc_phat_init(void) {
-    for(uint16_t k=0;k<GCC_N/2;k++) {
-        const float a=-2.f*PI_F*k/GCC_N;
-        twiddle[k].re=cosf(a);twiddle[k].im=sinf(a);
+#define GCC_STAGE_IDLE       0U
+#define GCC_STAGE_FFT_CH0    1U
+#define GCC_STAGE_FFT_CH1    2U
+#define GCC_STAGE_PHAT       3U
+#define GCC_STAGE_IFFT       4U
+#define GCC_STAGE_SEARCH     5U
+
+#define GCC_PI                3.14159265358979323846f
+#define GCC_MIN_RMS           12.0f
+#define GCC_EPSILON           1.0e-12f
+
+static arm_rfft_fast_instance_f32 fft_instance;
+static float fft_input[2][GCC_FFT_LENGTH];
+static float fft_spectrum[2][GCC_FFT_LENGTH];
+static float phat_spectrum[GCC_FFT_LENGTH];
+static float correlation[GCC_FFT_LENGTH];
+static float window_coefficients[GCC_INPUT_SAMPLES];
+static uint8_t stage = GCC_STAGE_IDLE;
+static uint8_t result_available = 0U;
+static uint32_t calculation_cycles_accum = 0U;
+
+volatile float tdoa_12_samples = 0.0f;
+volatile float tdoa_12_us = 0.0f;
+volatile uint32_t gcc_update_count = 0U;
+volatile uint32_t gcc_execution_cycles = 0U;
+volatile uint32_t gcc_max_execution_cycles = 0U;
+volatile float gcc_execution_us = 0.0f;
+volatile float gcc_max_execution_us = 0.0f;
+volatile uint32_t gcc_feed_skipped = 0U;
+
+static int gcc_max_lag_samples(void)
+{
+    const float max_delay_samples =
+        (GCC_MIC_SPACING_MM * 0.001f / GCC_SOUND_SPEED_MPS) *
+        GCC_SAMPLE_RATE_HZ;
+    int max_lag = (int)ceilf(max_delay_samples);
+
+    if (max_lag < 1) max_lag = 1;
+    if (max_lag > (int)(GCC_FFT_LENGTH / 2U - 1U))
+    {
+        max_lag = (int)(GCC_FFT_LENGTH / 2U - 1U);
     }
-    for(uint16_t i=0;i<GCC_N;i++) hann[i]=0.5f-0.5f*cosf((2.f*PI_F*i)/(GCC_N-1));
-    filled=0;stage=0;fft_chan=0;pair=1;
-    capturing=1;computing=0;windows_ok=0;have_result=0;
-    memset(accum,0,sizeof(accum));memset(result,0,sizeof(result));
+    return max_lag;
 }
-int gcc_phat_feed(const int16_t *four_ch,uint16_t frames) {
-    if (!capturing || computing){gcc_feed_skipped++;return 0;}
-    if(frames>GCC_N-filled) {filled=0;return 0;}
-    for(uint16_t i=0;i<frames;i++)
-        for(uint16_t c=0;c<4;c++)capture[c][filled+i]=four_ch[4U*i+c];
-    filled=(uint16_t)(filled+frames);
-    if(filled==GCC_N){capturing=0;computing=1;stage=1;fft_chan=0;pair=1;}
-    return 1;
+
+static void gcc_enable_dwt(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0U;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 }
-void gcc_phat_tick(void) {
-    if(!computing) return;
-    uint16_t work=0;
-    while(work++<BUDGET && computing) {
-        if(stage==1) {
-            float mean=0.f, power=0.f;
-            for(uint16_t i=0;i<GCC_N;i++)mean+=capture[fft_chan][i];
-            mean/=GCC_N;
-            for(uint16_t i=0;i<GCC_N;i++) {
-                float v=(float)capture[fft_chan][i]-mean;
-                power+=v*v;
-                /* Hann window minimizes spectral leakage */
-                float h=hann[i];
-                uint16_t j=bitrev9(i);
-                spectrum[fft_chan][j].re=v*h;
-                spectrum[fft_chan][j].im=0.f;
-            }
-            if(power/GCC_N<MIN_AC_RMS*MIN_AC_RMS){
-                gcc_calibrations_bad++;computing=0;capturing=1;filled=0;return;
-            }
-            fft_len=2;butterfly=0;stage=2;
-        } else if(stage==2) {
-            fft_step(spectrum[fft_chan],fft_len,butterfly++,0);
-            if(butterfly==GCC_N/2){butterfly=0;fft_len*=2U;
-                if(fft_len>GCC_N){fft_chan++;stage=(fft_chan==4)?3:1;}}
-        } else if(stage==3) {
-            pos=0;stage=4;
-        } else if(stage==4) {
-            /* FFT(x0)*conj(FFT(xi)) : correlation lag convention */
-            const Cpx a=spectrum[0][pos],b=spectrum[pair][pos];
-            const float re=a.re*b.re+a.im*b.im;
-            const float im=a.im*b.re-a.re*b.im;
-            const float mag=sqrtf(re*re+im*im);
-            const float inv=1.f/(mag+1e-5f);
-            workspace[bitrev9(pos)].re=re*inv;
-            workspace[bitrev9(pos)].im=im*inv;
-            if(++pos==GCC_N){fft_len=2;butterfly=0;stage=5;}
-        } else if(stage==5) {
-            fft_step(workspace,fft_len,butterfly++,1);
-            if(butterfly==GCC_N/2){butterfly=0;fft_len*=2U;
-                if(fft_len>GCC_N){pos=0;peak_power=0;rms_power=0;stage=6;}}
-        } else if(stage==6) {
-            /* GCC result: only physically/temporally plausible peak range */
-            if(pos==0){
-                float best=0.f;uint16_t kbest=0;
-                for(uint16_t k=0;k<GCC_N;k++){
-                    int lag=(k<=GCC_N/2)?(int)k:(int)k-(int)GCC_N;
-                    if(lag > MAX_ABS_LAG || lag < -MAX_ABS_LAG)continue;
-                    float a=fabsf(workspace[k].re);
-                    rms_power+=a;
-                    if(a>best){best=a;kbest=k;}
-                }
-                peak_power=best;
-                float avg=rms_power/(2*MAX_ABS_LAG+1);
-                if(best<MIN_PEAK_TO_MEAN*avg){
-                    gcc_calibrations_bad++;computing=0;capturing=1;filled=0;return;
-                }
-                /* Sub-sample parabolic peak interpolation, using correlation magnitude. */
-                uint16_t kl=(uint16_t)((kbest+GCC_N-1)%GCC_N), kr=(uint16_t)((kbest+1)%GCC_N);
-                float left=fabsf(workspace[kl].re),mid=fabsf(workspace[kbest].re),right=fabsf(workspace[kr].re);
-                float denom=left-2.f*mid+right;
-                float fraction=(fabsf(denom)>1e-7f)?0.5f*(left-right)/denom:0.f;
-                if(fraction>0.5f)fraction=0.5f;
-                if(fraction< -0.5f)fraction= -0.5f;
-                int lag=(kbest<=GCC_N/2)?(int)kbest:(int)kbest-(int)GCC_N;
-                trial[pair]=(float)lag+fraction;
-                pair++;
-                if(pair==4){stage=7;}else{stage=3;}
-            }
-        } else if(stage==7) {
-            /* Window-to-window consistency: a single corrupted peak is not enough. */
-            int consistent=1;
-            if(windows_ok>0)for(uint16_t c=1;c<4;c++)
-                if(fabsf(trial[c]-(accum[c]/windows_ok))>2.0f) consistent=0;
-            if(!consistent){windows_ok=0;memset(accum,0,sizeof(accum));gcc_calibrations_bad++;}
-            else {for(uint16_t c=1;c<4;c++)accum[c]+=trial[c];windows_ok++;}
-            if(windows_ok>=CAL_WINDOWS){
-                result[0]=0;
-                for(uint16_t c=1;c<4;c++)result[c]=accum[c]/CAL_WINDOWS;
-                have_result=1;gcc_calibrations_ok++;computing=0;capturing=0;filled=0;
-            }else{computing=0;capturing=1;filled=0;}
+
+static void gcc_record_execution(void)
+{
+    const uint32_t elapsed = calculation_cycles_accum;
+
+    gcc_execution_cycles = elapsed;
+    if (elapsed > gcc_max_execution_cycles)
+    {
+        gcc_max_execution_cycles = elapsed;
+    }
+
+    gcc_execution_us =
+        ((float)elapsed * 1000000.0f) / (float)SystemCoreClock;
+    if (gcc_execution_us > gcc_max_execution_us)
+    {
+        gcc_max_execution_us = gcc_execution_us;
+    }
+}
+
+static void gcc_compute_phat(void)
+{
+    /* Y * conj(X): positive lag means channel 1 is delayed relative to 0. */
+    phat_spectrum[0] = 0.0f;
+    phat_spectrum[1] = 0.0f;
+
+    for (uint32_t k = 1U; k < GCC_FFT_LENGTH / 2U; k++)
+    {
+        const float x_re = fft_spectrum[0][2U * k];
+        const float x_im = fft_spectrum[0][2U * k + 1U];
+        const float y_re = fft_spectrum[1][2U * k];
+        const float y_im = fft_spectrum[1][2U * k + 1U];
+        const float re = y_re * x_re + y_im * x_im;
+        const float im = y_im * x_re - y_re * x_im;
+        const float magnitude = sqrtf(re * re + im * im);
+
+        if (magnitude > GCC_EPSILON)
+        {
+            phat_spectrum[2U * k] = re / magnitude;
+            phat_spectrum[2U * k + 1U] = im / magnitude;
+        }
+        else
+        {
+            phat_spectrum[2U * k] = 0.0f;
+            phat_spectrum[2U * k + 1U] = 0.0f;
         }
     }
+
+    /* CMSIS-DSP's packed real FFT stores Nyquist at element 1. */
+    {
+        const float x_re = fft_spectrum[0][1];
+        const float y_re = fft_spectrum[1][1];
+        const float re = y_re * x_re;
+        const float magnitude = fabsf(re);
+        phat_spectrum[1] =
+            (magnitude > GCC_EPSILON) ? (re / magnitude) : 0.0f;
+    }
 }
-int gcc_phat_ready(void){return have_result!=0;}
-void gcc_phat_get_delays(float out[4]){for(uint16_t i=0;i<4;i++)out[i]=result[i];}
+
+static void gcc_finish_calculation(void)
+{
+    const int max_lag = gcc_max_lag_samples();
+    float peak = 0.0f;
+    float mean = 0.0f;
+    uint16_t best_index = 0U;
+    uint32_t candidate_count = 0U;
+
+    for (int lag = -max_lag; lag <= max_lag; lag++)
+    {
+        const uint16_t index = (uint16_t)((lag >= 0) ?
+            lag : (int)GCC_FFT_LENGTH + lag);
+        const float value = fabsf(correlation[index]);
+
+        mean += value;
+        candidate_count++;
+        if (value > peak)
+        {
+            peak = value;
+            best_index = index;
+        }
+    }
+
+    mean /= (float)candidate_count;
+
+    if (peak <= GCC_EPSILON || peak < (2.0f * mean))
+    {
+        stage = GCC_STAGE_IDLE;
+        result_available = 0U;
+        return;
+    }
+
+    {
+        const uint16_t left_index =
+            (uint16_t)((best_index + GCC_FFT_LENGTH - 1U) % GCC_FFT_LENGTH);
+        const uint16_t right_index =
+            (uint16_t)((best_index + 1U) % GCC_FFT_LENGTH);
+        const float left = fabsf(correlation[left_index]);
+        const float middle = fabsf(correlation[best_index]);
+        const float right = fabsf(correlation[right_index]);
+        const float denominator = left - 2.0f * middle + right;
+        float fraction = 0.0f;
+        const int integer_lag = (best_index <= GCC_FFT_LENGTH / 2U) ?
+            (int)best_index : (int)best_index - (int)GCC_FFT_LENGTH;
+
+        if (fabsf(denominator) > GCC_EPSILON)
+        {
+            fraction = 0.5f * (left - right) / denominator;
+            if (fraction > 0.5f) fraction = 0.5f;
+            if (fraction < -0.5f) fraction = -0.5f;
+        }
+
+        tdoa_12_samples = (float)integer_lag + fraction;
+        tdoa_12_us = tdoa_12_samples * 1000000.0f /
+                      GCC_SAMPLE_RATE_HZ;
+        result_available = 1U;
+        gcc_update_count++;
+    }
+
+    stage = GCC_STAGE_IDLE;
+}
+
+void gcc_phat_init(void)
+{
+    (void)arm_rfft_fast_init_f32(&fft_instance, GCC_FFT_LENGTH);
+    gcc_enable_dwt();
+
+    for (uint32_t i = 0; i < GCC_INPUT_SAMPLES; i++)
+    {
+        const float phase =
+            GCC_PI * (float)i / (float)(GCC_INPUT_SAMPLES - 1U);
+        window_coefficients[i] = 0.5f - 0.5f * cosf(phase);
+    }
+
+    stage = GCC_STAGE_IDLE;
+    result_available = 0U;
+    calculation_cycles_accum = 0U;
+    tdoa_12_samples = 0.0f;
+    tdoa_12_us = 0.0f;
+    gcc_update_count = 0U;
+    gcc_execution_cycles = 0U;
+    gcc_max_execution_cycles = 0U;
+    gcc_execution_us = 0.0f;
+    gcc_max_execution_us = 0.0f;
+    gcc_feed_skipped = 0U;
+}
+
+int gcc_phat_feed(const int16_t *interleaved_stereo, uint16_t frames)
+{
+    float channel_power[2] = {0.0f, 0.0f};
+    float channel_mean[2] = {0.0f, 0.0f};
+    uint32_t stage_start_cycles;
+
+    if (stage != GCC_STAGE_IDLE || frames != GCC_INPUT_SAMPLES)
+    {
+        gcc_feed_skipped++;
+        return 0;
+    }
+
+    calculation_cycles_accum = 0U;
+    stage_start_cycles = DWT->CYCCNT;
+
+    /* Copy and preprocess the frame before the next SPI transaction can
+       reuse the receiver's rx_frame storage. */
+    for (uint32_t i = 0; i < GCC_INPUT_SAMPLES; i++)
+    {
+        channel_mean[0] += (float)interleaved_stereo[2U * i];
+        channel_mean[1] += (float)interleaved_stereo[2U * i + 1U];
+    }
+    channel_mean[0] /= (float)GCC_INPUT_SAMPLES;
+    channel_mean[1] /= (float)GCC_INPUT_SAMPLES;
+
+    for (uint32_t i = 0; i < GCC_INPUT_SAMPLES; i++)
+    {
+        const float centered0 =
+            (float)interleaved_stereo[2U * i] - channel_mean[0];
+        const float centered1 =
+            (float)interleaved_stereo[2U * i + 1U] - channel_mean[1];
+
+        channel_power[0] += centered0 * centered0;
+        channel_power[1] += centered1 * centered1;
+        fft_input[0][i] = centered0 * window_coefficients[i];
+        fft_input[1][i] = centered1 * window_coefficients[i];
+    }
+
+    calculation_cycles_accum += DWT->CYCCNT - stage_start_cycles;
+
+    if ((channel_power[0] / (float)GCC_INPUT_SAMPLES) <
+            (GCC_MIN_RMS * GCC_MIN_RMS) ||
+        (channel_power[1] / (float)GCC_INPUT_SAMPLES) <
+            (GCC_MIN_RMS * GCC_MIN_RMS))
+    {
+        gcc_record_execution();
+        result_available = 0U;
+        return 0;
+    }
+
+    stage_start_cycles = DWT->CYCCNT;
+    for (uint32_t i = GCC_INPUT_SAMPLES; i < GCC_FFT_LENGTH; i++)
+    {
+        fft_input[0][i] = 0.0f;
+        fft_input[1][i] = 0.0f;
+    }
+    calculation_cycles_accum += DWT->CYCCNT - stage_start_cycles;
+
+    stage = GCC_STAGE_FFT_CH0;
+    return 1;
+}
+
+void gcc_phat_tick(void)
+{
+    uint8_t stage_before;
+    uint32_t stage_start_cycles;
+
+    if (stage == GCC_STAGE_IDLE)
+    {
+        return;
+    }
+
+    stage_before = stage;
+    stage_start_cycles = DWT->CYCCNT;
+
+    switch (stage)
+    {
+        case GCC_STAGE_FFT_CH0:
+            arm_rfft_fast_f32(&fft_instance, fft_input[0],
+                              fft_spectrum[0], 0);
+            stage = GCC_STAGE_FFT_CH1;
+            break;
+
+        case GCC_STAGE_FFT_CH1:
+            arm_rfft_fast_f32(&fft_instance, fft_input[1],
+                              fft_spectrum[1], 0);
+            stage = GCC_STAGE_PHAT;
+            break;
+
+        case GCC_STAGE_PHAT:
+            gcc_compute_phat();
+            stage = GCC_STAGE_IFFT;
+            break;
+
+        case GCC_STAGE_IFFT:
+            arm_rfft_fast_f32(&fft_instance, phat_spectrum,
+                              correlation, 1);
+            stage = GCC_STAGE_SEARCH;
+            break;
+
+        case GCC_STAGE_SEARCH:
+            gcc_finish_calculation();
+            break;
+
+        default:
+            stage = GCC_STAGE_IDLE;
+            break;
+    }
+
+    calculation_cycles_accum += DWT->CYCCNT - stage_start_cycles;
+
+    if (stage_before == GCC_STAGE_SEARCH && stage == GCC_STAGE_IDLE)
+    {
+        gcc_record_execution();
+    }
+}
+
+int gcc_phat_ready(void)
+{
+    return result_available != 0U;
+}
+
+void gcc_phat_get_tdoa(float *samples, float *microseconds)
+{
+    if (samples != NULL) *samples = tdoa_12_samples;
+    if (microseconds != NULL) *microseconds = tdoa_12_us;
+}

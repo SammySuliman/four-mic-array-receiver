@@ -61,7 +61,7 @@ main-build: four_mic_array_receiver.elf secondary-outputs
 
 # Tool invocations
 four_mic_array_receiver.elf four_mic_array_receiver.map: $(OBJS) $(USER_OBJS) C:\Users\sammy\STM32CubeIDE\workspace_1.19.0\four_mic_array_receiver\STM32L475VGTX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-gcc -o "four_mic_array_receiver.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"C:\Users\sammy\STM32CubeIDE\workspace_1.19.0\four_mic_array_receiver\STM32L475VGTX_FLASH.ld" --specs=nosys.specs -Wl,-Map="four_mic_array_receiver.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
+	arm-none-eabi-gcc -o "four_mic_array_receiver.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"C:\Users\sammy\STM32CubeIDE\workspace_1.19.0\four_mic_array_receiver\STM32L475VGTX_FLASH.ld" --specs=nosys.specs -Wl,-Map="four_mic_array_receiver.map" -Wl,--gc-sections -static -L../Drivers/CMSIS/DSP/Lib/GCC --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
 	@echo 'Finished building target: $@'
 	@echo ' '
 

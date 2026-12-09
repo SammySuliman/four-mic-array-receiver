@@ -1,7 +1,10 @@
-../Core/Src/gcc_phat.c:29:17:bitrev9	24	static
-../Core/Src/gcc_phat.c:34:13:fft_step	64	static
-../Core/Src/gcc_phat.c:47:6:gcc_phat_init	24	static
-../Core/Src/gcc_phat.c:57:5:gcc_phat_feed	24	static
-../Core/Src/gcc_phat.c:66:6:gcc_phat_tick	136	static
-../Core/Src/gcc_phat.c:150:5:gcc_phat_ready	4	static
-../Core/Src/gcc_phat.c:151:6:gcc_phat_get_delays	24	static
+../Core/Src/gcc_phat.c:37:12:gcc_max_lag_samples	16	static
+../Core/Src/gcc_phat.c:52:13:gcc_enable_dwt	4	static
+../Core/Src/gcc_phat.c:59:13:gcc_record_execution	16	static
+../Core/Src/gcc_phat.c:77:13:gcc_compute_phat	56	static
+../Core/Src/gcc_phat.c:116:13:gcc_finish_calculation	72	static
+../Core/Src/gcc_phat.c:178:6:gcc_phat_init	16	static
+../Core/Src/gcc_phat.c:203:5:gcc_phat_feed	56	static
+../Core/Src/gcc_phat.c:265:6:gcc_phat_tick	16	static
+../Core/Src/gcc_phat.c:320:5:gcc_phat_ready	4	static
+../Core/Src/gcc_phat.c:325:6:gcc_phat_get_tdoa	16	static

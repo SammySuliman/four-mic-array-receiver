@@ -13,6 +13,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "audio_frame.h"
+#include "gcc_phat.h"
 #include "mono_audio_frame.h"
 #include <stdint.h>
 #include <string.h>
@@ -78,8 +79,9 @@ static volatile uint32_t local_audio_underruns = 0;
 static volatile uint32_t local_audio_overruns = 0;
 static volatile uint32_t mono_audio_frames = 0;
 
-#define SPI_REQUEST_INTERVAL_MS 8U
+#define SPI_REQUEST_INTERVAL_MS 0U
 static uint32_t last_spi_request_tick = 0;
+static uint32_t gcc_frame_interval_counter = 0U;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -278,6 +280,15 @@ static void BuildAndForwardMonoFrame(const AudioFrame_t *remote_frame)
     {
         mono_audio_frames++;
     }
+
+    /* Observational only: use A1's received stereo pair without changing
+       the mono packet currently forwarded to the PC. */
+    gcc_frame_interval_counter++;
+    if (gcc_frame_interval_counter >= GCC_UPDATE_INTERVAL_FRAMES)
+    {
+        gcc_frame_interval_counter = 0U;
+        (void)gcc_phat_feed(remote_frame->samples, AUDIO_FRAME_SAMPLES);
+    }
 }
 
 static void ProcessRemoteAudioFrame(AudioFrame_t *frame)
@@ -338,6 +349,7 @@ int main(void)
   MX_DFSDM1_Init();
   MX_USART1_UART_Init();
   MX_SPI1_Init();
+  gcc_phat_init();
   /* USER CODE BEGIN 2 */
   if (HAL_DFSDM_FilterRegularStart_DMA(&hdfsdm1_filter1, mic1_dma,
                                        MIC_DMA_SAMPLES) != HAL_OK)
@@ -363,6 +375,9 @@ int main(void)
 
   while (1)
   {
+
+    /* Run at most one GCC-PHAT processing stage per main-loop pass. */
+    gcc_phat_tick();
 
     ServiceLocalMicrophones();
 
